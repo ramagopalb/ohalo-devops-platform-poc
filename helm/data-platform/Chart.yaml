@@ -1,0 +1,17 @@
+apiVersion: v2
+name: data-platform
+description: Ohalo DevOps Platform — Data X-Ray containerised analytical pipeline
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - ohalo
+  - data-governance
+  - kubernetes
+  - elasticsearch
+maintainers:
+  - name: Ram Gopal Reddy Basireddy
+    email: Rambasir142@gmail.com
+annotations:
+  managed-by: ohalo-devops-platform
+  compliance: iso27001

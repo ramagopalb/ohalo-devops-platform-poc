@@ -1,0 +1,277 @@
+---
+# Ohalo Data Platform — Prometheus SLO Alerting Rules
+# Covers: data processing pipeline, Elasticsearch, Redis, PostgreSQL
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ohalo-data-platform-slo
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: ohalo-data-platform
+    app.kubernetes.io/component: observability
+    prometheus: kube-prometheus
+    role: alert-rules
+spec:
+  groups:
+    # ── Data Processing Pipeline SLOs ────────────────────────────────────────
+    - name: ohalo.data_processing.slo
+      interval: 30s
+      rules:
+        # SLO: 99.9% of data processing requests succeed within 2s (30-day window)
+        - record: ohalo:data_processing:request_success_rate_5m
+          expr: |
+            sum(rate(ohalo_data_processor_requests_total{status="success"}[5m]))
+            /
+            sum(rate(ohalo_data_processor_requests_total[5m]))
+
+        - record: ohalo:data_processing:request_latency_p99_5m
+          expr: |
+            histogram_quantile(0.99,
+              sum(rate(ohalo_data_processor_request_duration_seconds_bucket[5m])) by (le)
+            )
+
+        # Fast burn alert: consuming 2% error budget in 1h (would exhaust in 5 days)
+        - alert: OhaloDataProcessingHighErrorRateFastBurn
+          expr: |
+            (
+              sum(rate(ohalo_data_processor_requests_total{status="error"}[1h]))
+              /
+              sum(rate(ohalo_data_processor_requests_total[1h]))
+            ) > 0.02
+          for: 2m
+          labels:
+            severity: critical
+            slo: data-processing
+            burn_rate: fast
+          annotations:
+            summary: "Data processing error rate fast burn (>2% in 1h)"
+            description: >-
+              Error rate {{ printf "%.2f" $value | multiply 100 }}% over the last hour.
+              SLO target is 99.9% availability. Fast-burn alert: error budget will be
+              exhausted within ~5 days at this rate.
+            runbook_url: "https://runbooks.ohalo.co/data-processing-errors"
+            dashboard_url: "https://grafana.ohalo.co/d/data-platform/overview"
+
+        # Slow burn alert: consuming error budget 6x faster over 6h window
+        - alert: OhaloDataProcessingSlowBurn
+          expr: |
+            (
+              sum(rate(ohalo_data_processor_requests_total{status="error"}[6h]))
+              /
+              sum(rate(ohalo_data_processor_requests_total[6h]))
+            ) > 0.005
+          for: 15m
+          labels:
+            severity: warning
+            slo: data-processing
+            burn_rate: slow
+          annotations:
+            summary: "Data processing error rate slow burn (>0.5% over 6h)"
+            description: >-
+              Sustained error rate of {{ printf "%.3f" $value | multiply 100 }}% over 6h.
+              Investigate before error budget is exhausted.
+
+        # Latency SLO: p99 < 2 seconds
+        - alert: OhaloDataProcessingHighLatency
+          expr: ohalo:data_processing:request_latency_p99_5m > 2.0
+          for: 5m
+          labels:
+            severity: warning
+            slo: data-processing-latency
+          annotations:
+            summary: "Data processing p99 latency exceeds 2s SLO"
+            description: >-
+              p99 latency is {{ $value }}s (threshold: 2s). Data governance
+              scans may be timing out affecting customer experience.
+
+    # ── Elasticsearch SLOs ────────────────────────────────────────────────────
+    - name: ohalo.elasticsearch.slo
+      interval: 30s
+      rules:
+        - record: ohalo:elasticsearch:indexing_rate_5m
+          expr: |
+            sum(rate(elasticsearch_indices_indexing_index_total[5m]))
+
+        - record: ohalo:elasticsearch:search_latency_p99_5m
+          expr: |
+            histogram_quantile(0.99,
+              sum(rate(elasticsearch_indices_search_fetch_time_seconds_bucket[5m])) by (le)
+            )
+
+        - alert: OhaloElasticsearchClusterHealthRed
+          expr: elasticsearch_cluster_health_status{color="red"} == 1
+          for: 1m
+          labels:
+            severity: critical
+            component: elasticsearch
+          annotations:
+            summary: "Elasticsearch cluster health is RED"
+            description: >-
+              Elasticsearch cluster {{ $labels.cluster }} health is RED.
+              One or more primary shards are unassigned. Data may be inaccessible.
+            runbook_url: "https://runbooks.ohalo.co/elasticsearch-cluster-red"
+
+        - alert: OhaloElasticsearchClusterHealthYellow
+          expr: elasticsearch_cluster_health_status{color="yellow"} == 1
+          for: 5m
+          labels:
+            severity: warning
+            component: elasticsearch
+          annotations:
+            summary: "Elasticsearch cluster health is YELLOW"
+            description: >-
+              Elasticsearch cluster health is YELLOW (replica shards unassigned).
+              Investigate node availability.
+
+        - alert: OhaloElasticsearchIndexingLag
+          expr: |
+            sum(rate(elasticsearch_indices_indexing_index_total[5m])) < 100
+          for: 10m
+          labels:
+            severity: warning
+            component: elasticsearch
+          annotations:
+            summary: "Elasticsearch indexing rate dropped below 100 docs/sec"
+            description: >-
+              Indexing rate is {{ $value }} docs/sec (expected >100/sec).
+              Data X-Ray classification pipeline may be backing up.
+
+        - alert: OhaloElasticsearchDiskUsageHigh
+          expr: |
+            (
+              elasticsearch_filesystem_data_size_bytes - elasticsearch_filesystem_data_free_bytes
+            ) / elasticsearch_filesystem_data_size_bytes > 0.80
+          for: 5m
+          labels:
+            severity: warning
+            component: elasticsearch
+          annotations:
+            summary: "Elasticsearch disk usage exceeds 80%"
+            description: >-
+              Node {{ $labels.node }} disk usage is {{ printf "%.1f" $value | multiply 100 }}%.
+              Review ILM policies or expand storage.
+
+        - alert: OhaloElasticsearchJvmHeapHigh
+          expr: |
+            elasticsearch_jvm_memory_used_bytes{area="heap"}
+            /
+            elasticsearch_jvm_memory_max_bytes{area="heap"} > 0.85
+          for: 5m
+          labels:
+            severity: warning
+            component: elasticsearch
+          annotations:
+            summary: "Elasticsearch JVM heap usage exceeds 85%"
+            description: >-
+              Node {{ $labels.node }} heap usage is {{ printf "%.1f" $value | multiply 100 }}%.
+              Risk of GC pressure and indexing slowdowns.
+
+    # ── Redis SLOs ────────────────────────────────────────────────────────────
+    - name: ohalo.redis.slo
+      interval: 30s
+      rules:
+        - alert: OhaloRedisMemoryUsageHigh
+          expr: |
+            redis_memory_used_bytes / redis_memory_max_bytes > 0.85
+          for: 5m
+          labels:
+            severity: warning
+            component: redis
+          annotations:
+            summary: "Redis memory usage exceeds 85%"
+            description: >-
+              Redis instance {{ $labels.addr }} memory at
+              {{ printf "%.1f" $value | multiply 100 }}%.
+
+        - alert: OhaloRedisConnectionSaturation
+          expr: redis_connected_clients / redis_config_maxclients > 0.90
+          for: 2m
+          labels:
+            severity: warning
+            component: redis
+          annotations:
+            summary: "Redis connection pool near saturation (>90%)"
+
+        - alert: OhaloRedisReplicationLag
+          expr: redis_replication_offset_bytes > 1073741824  # 1GB
+          for: 5m
+          labels:
+            severity: warning
+            component: redis
+          annotations:
+            summary: "Redis replication lag exceeds 1GB"
+
+    # ── PostgreSQL SLOs ───────────────────────────────────────────────────────
+    - name: ohalo.postgresql.slo
+      interval: 30s
+      rules:
+        - alert: OhaloPostgresConnectionsHigh
+          expr: |
+            pg_stat_activity_count / pg_settings_max_connections > 0.80
+          for: 5m
+          labels:
+            severity: warning
+            component: postgresql
+          annotations:
+            summary: "PostgreSQL connections above 80% of max_connections"
+
+        - alert: OhaloPostgresDeadlockRate
+          expr: |
+            rate(pg_stat_database_deadlocks_total[5m]) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+            component: postgresql
+          annotations:
+            summary: "PostgreSQL deadlock rate exceeds 0.1/sec"
+
+        - alert: OhaloPostgresReplicationLag
+          expr: |
+            pg_replication_lag > 30
+          for: 2m
+          labels:
+            severity: critical
+            component: postgresql
+          annotations:
+            summary: "PostgreSQL replication lag exceeds 30 seconds"
+            runbook_url: "https://runbooks.ohalo.co/postgresql-replication-lag"
+
+    # ── Kubernetes Platform SLOs ──────────────────────────────────────────────
+    - name: ohalo.kubernetes.slo
+      interval: 30s
+      rules:
+        - alert: OhaloPodCrashLooping
+          expr: |
+            rate(kube_pod_container_status_restarts_total{namespace="data-platform"}[15m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "Pod {{ $labels.pod }} is crash-looping in data-platform namespace"
+
+        - alert: OhaloNodeDiskPressure
+          expr: kube_node_status_condition{condition="DiskPressure",status="true"} == 1
+          for: 2m
+          labels:
+            severity: critical
+            component: kubernetes
+          annotations:
+            summary: "Node {{ $labels.node }} is under disk pressure"
+            runbook_url: "https://runbooks.ohalo.co/node-disk-pressure"
+
+        - alert: OhaloHPAMaxReplicasReached
+          expr: |
+            kube_horizontalpodautoscaler_status_current_replicas
+            /
+            kube_horizontalpodautoscaler_spec_max_replicas == 1
+          for: 10m
+          labels:
+            severity: warning
+            component: kubernetes
+          annotations:
+            summary: "HPA {{ $labels.horizontalpodautoscaler }} has reached max replicas"
+            description: >-
+              {{ $labels.horizontalpodautoscaler }} has been at max replicas for 10 minutes.
+              Consider increasing the HPA max or the underlying node capacity.
